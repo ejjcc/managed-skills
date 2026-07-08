@@ -73,6 +73,16 @@ skill-profile forget old-skill               # after uninstalling one
 
 Changes take effect in **new** sessions. The tool only ever removes symlinks that point into the pool — real project skills and foreign symlinks are never touched.
 
+## Agent integration
+
+Install the companion wrapper skill so your agent can drive the tool from natural language ("load the frontend profile", "link sql-tuning into this project", "classify this new skill"):
+
+```bash
+npx -y skills@latest add ejjcc/managed-skills --skill skill-profile --agent claude-code -y
+```
+
+It is a thin `SKILL.md` mapping those requests to the CLI commands (see [skills/skill-profile/](skills/skill-profile/SKILL.md)). Keep it in your always-on skills directory. In recent Claude Code versions newly linked skills register live in the running session; suggest a fresh session as a fallback.
+
 ## Maintenance
 
 - **New skill installed?** It lands in your global dir; `status` flags it as unclassified. Run `skill-profile add <name> <group>` to classify it (moving between global and pool happens automatically). `sync-pool` remains available for bulk migrations after editing `catalog.json` by hand.
