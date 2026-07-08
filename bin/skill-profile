@@ -25,6 +25,11 @@ Commands (run inside a project directory):
   skill-profile link <group|skill>...        add pool skills/groups ad hoc
   skill-profile unlink <group|skill>...      remove managed links
   skill-profile clear                        remove all managed links here
+
+apply/link/unlink/clear also take --global: manage the links in the GLOBAL
+skills dir instead of a project, making the selection visible to every
+session on this machine. Device-local: the links are added to the config
+repo's .git/info/exclude, so they never sync to other machines.
   skill-profile status                       project links + global/pool drift check
   skill-profile list                         profiles and pool groups
   skill-profile add <skill> <group> [--link] classify a (newly installed) skill:
@@ -47,7 +52,7 @@ Only symlinks pointing into the pool are ever removed; real project skills
 and foreign symlinks are never touched. New sessions pick up changes.
 """
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 import json
 import os
@@ -91,14 +96,20 @@ def load_catalog():
     return cat.get("global", {}), cat.get("pool", {}), cfg
 
 
-def skill_dirs(root):
+def skill_dirs(root, exclude_links_into=None):
+    """Skill dirs under root. With exclude_links_into, symlinks resolving into
+    that directory (device-level pool links) are not counted as residents."""
     if not os.path.isdir(root):
         return []
     out = []
+    excl = os.path.realpath(exclude_links_into) + os.sep if exclude_links_into else None
     for name in sorted(os.listdir(root)):
         d = os.path.join(root, name)
-        if os.path.isdir(d) and os.path.exists(os.path.join(d, "SKILL.md")):
-            out.append(name)
+        if not (os.path.isdir(d) and os.path.exists(os.path.join(d, "SKILL.md"))):
+            continue
+        if excl and os.path.islink(d) and os.path.realpath(d).startswith(excl):
+            continue
+        out.append(name)
     return out
 
 
@@ -133,7 +144,11 @@ def resolve_selection(tokens, pool_groups, pool_dir):
     return selected, missing
 
 
-def project_paths(cfg):
+def project_paths(cfg, device=False):
+    if device:
+        links_dir = cfg["skills_dir"]
+        base = os.path.dirname(links_dir)
+        return base, links_dir, os.path.join(base, ".skill-profile-device")
     proj = os.getcwd()
     for guarded in (cfg["skills_dir"], cfg["pool_dir"], CONFIG_HOME):
         g = os.path.realpath(guarded)
@@ -158,7 +173,7 @@ def managed_links(links_dir, pool_dir):
     return out
 
 
-def update_git_exclude(proj, link_names, cfg):
+def update_git_exclude(proj, link_names, links_rel, state_rel):
     """Keep managed link paths in .git/info/exclude (local-only ignore)."""
     try:
         exclude = subprocess.run(
@@ -175,17 +190,34 @@ def update_git_exclude(proj, link_names, cfg):
     if EXCLUDE_BEGIN in lines and EXCLUDE_END in lines:
         b, e = lines.index(EXCLUDE_BEGIN), lines.index(EXCLUDE_END)
         lines = lines[:b] + lines[e + 1:]
-    state_rel = os.path.join(os.path.dirname(cfg["project_dir"]), ".skill-profile")
     block = [EXCLUDE_BEGIN, state_rel]
-    block += [os.path.join(cfg["project_dir"], n) for n in sorted(link_names)]
+    block += [os.path.join(links_rel, n) for n in sorted(link_names)]
     block.append(EXCLUDE_END)
     os.makedirs(os.path.dirname(exclude), exist_ok=True)
     with open(exclude, "w", encoding="utf-8") as f:
         f.write("\n".join(lines + block) + "\n")
 
 
-def set_links(target_skills, state_label, dry_run, cfg):
-    proj, links_dir, state_path = project_paths(cfg)
+def update_device_gitignore(links_dir, link_names):
+    path = os.path.join(links_dir, ".gitignore")
+    lines = []
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    if EXCLUDE_BEGIN in lines and EXCLUDE_END in lines:
+        b, e = lines.index(EXCLUDE_BEGIN), lines.index(EXCLUDE_END)
+        lines = lines[:b] + lines[e + 1:]
+    if not link_names and not lines:
+        if os.path.exists(path):
+            os.remove(path)
+        return
+    block = [EXCLUDE_BEGIN, ".gitignore"] + sorted(link_names) + [EXCLUDE_END]
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines + block) + "\n")
+
+
+def set_links(target_skills, state_label, dry_run, cfg, device=False):
+    proj, links_dir, state_path = project_paths(cfg, device)
     current = managed_links(links_dir, cfg["pool_dir"])
     to_add = sorted(target_skills - set(current))
     to_remove = sorted(set(current) - target_skills)
@@ -208,11 +240,20 @@ def set_links(target_skills, state_label, dry_run, cfg):
     if state_label is not None:
         with open(state_path, "w", encoding="utf-8") as f:
             f.write(state_label + "\n")
-    update_git_exclude(proj, target_skills, cfg)
-    print(f"project skills: {len(target_skills)} linked. Takes effect in NEW sessions.")
+    if device:
+        # a .gitignore inside the skills dir outranks any repo-root whitelist
+        # (deeper gitignore files win), and it ignores itself so the whole
+        # arrangement stays local to this machine
+        update_device_gitignore(links_dir, target_skills)
+        print(f"device-global skills: {len(target_skills)} linked (local to this "
+              f"machine; excluded from the config repo). Takes effect in NEW sessions.")
+    else:
+        update_git_exclude(proj, target_skills, cfg["project_dir"],
+                           os.path.join(os.path.dirname(cfg["project_dir"]), ".skill-profile"))
+        print(f"project skills: {len(target_skills)} linked. Takes effect in NEW sessions.")
 
 
-def cmd_apply(name, dry_run):
+def cmd_apply(name, dry_run, device=False):
     _, pool_groups, cfg = load_catalog()
     profile = load_profile(name)
     selected, missing = resolve_selection(
@@ -221,12 +262,12 @@ def cmd_apply(name, dry_run):
     if missing:
         print(f"warning: not found in pool: {', '.join(missing)}")
     print(f"profile: {name} — {len(selected)} skill(s)")
-    set_links(selected, name, dry_run, cfg)
+    set_links(selected, name, dry_run, cfg, device)
 
 
-def cmd_link(tokens, unlink=False):
+def cmd_link(tokens, unlink=False, device=False):
     _, pool_groups, cfg = load_catalog()
-    _, links_dir, _ = project_paths(cfg)
+    _, links_dir, _ = project_paths(cfg, device)
     selected, missing = resolve_selection(tokens, pool_groups, cfg["pool_dir"])
     if missing:
         print(f"warning: not found in pool: {', '.join(missing)}")
@@ -234,13 +275,13 @@ def cmd_link(tokens, unlink=False):
         die("nothing to do")
     current = set(managed_links(links_dir, cfg["pool_dir"]))
     target = current - selected if unlink else current | selected
-    set_links(target, None, dry_run=False, cfg=cfg)
+    set_links(target, None, dry_run=False, cfg=cfg, device=device)
 
 
-def cmd_clear():
+def cmd_clear(device=False):
     _, _, cfg = load_catalog()
-    set_links(set(), "", dry_run=False, cfg=cfg)
-    _, _, state_path = project_paths(cfg)
+    set_links(set(), "", dry_run=False, cfg=cfg, device=device)
+    _, _, state_path = project_paths(cfg, device)
     if os.path.exists(state_path):
         os.remove(state_path)
 
@@ -249,10 +290,13 @@ def cmd_status():
     global_groups, pool_groups, cfg = load_catalog()
     global_expected = {s for g in global_groups.values() for s in g}
     pool_expected = {s for g in pool_groups.values() for s in g}
-    on_global = set(skill_dirs(cfg["skills_dir"]))
+    on_global = set(skill_dirs(cfg["skills_dir"], exclude_links_into=cfg["pool_dir"]))
     on_pool = set(skill_dirs(cfg["pool_dir"]))
+    device_links = managed_links(cfg["skills_dir"], cfg["pool_dir"])
 
     print(f"global base: {len(on_global)} skills, pool: {len(on_pool)} skills")
+    if device_links:
+        print(f"device-global links ({len(device_links)}): {', '.join(sorted(device_links))}")
     for label, items in [
         ("global skills not in catalog (new install? classify them)", on_global - global_expected - pool_expected),
         ("global skills that catalog says belong in pool (run sync-pool)", on_global & pool_expected),
@@ -302,7 +346,7 @@ def cmd_list():
 def cmd_sync_pool(dry_run):
     _, pool_groups, cfg = load_catalog()
     pool_expected = {s for g in pool_groups.values() for s in g}
-    on_global = set(skill_dirs(cfg["skills_dir"]))
+    on_global = set(skill_dirs(cfg["skills_dir"], exclude_links_into=cfg["pool_dir"]))
     on_pool = set(skill_dirs(cfg["pool_dir"]))
     to_move = sorted(on_global & pool_expected)
     if not to_move:
@@ -350,7 +394,7 @@ def cmd_add(skill, group_token, link):
     _, _, cfg = load_catalog()
     cat = load_json(CATALOG_PATH)
 
-    in_global = skill in skill_dirs(cfg["skills_dir"])
+    in_global = skill in skill_dirs(cfg["skills_dir"], exclude_links_into=cfg["pool_dir"])
     in_pool = skill in skill_dirs(cfg["pool_dir"])
     if not in_global and not in_pool:
         die(f"skill '{skill}' not found in {cfg['skills_dir']} or {cfg['pool_dir']}\n"
@@ -421,20 +465,22 @@ def main():
         print(f"skill-profile {__version__}")
         return
     cmd, rest = args[0], args[1:]
+    device = "--global" in rest
     if cmd == "list":
         cmd_list()
     elif cmd == "status":
         cmd_status()
     elif cmd == "apply":
-        if not rest:
-            die("usage: skill-profile apply <profile> [--dry-run]")
-        cmd_apply(rest[0], "--dry-run" in rest[1:])
+        pos = [t for t in rest if not t.startswith("-")]
+        if not pos:
+            die("usage: skill-profile apply <profile> [--dry-run] [--global]")
+        cmd_apply(pos[0], "--dry-run" in rest, device)
     elif cmd == "link":
-        cmd_link([t for t in rest if not t.startswith("-")])
+        cmd_link([t for t in rest if not t.startswith("-")], device=device)
     elif cmd == "unlink":
-        cmd_link([t for t in rest if not t.startswith("-")], unlink=True)
+        cmd_link([t for t in rest if not t.startswith("-")], unlink=True, device=device)
     elif cmd == "clear":
-        cmd_clear()
+        cmd_clear(device)
     elif cmd == "add":
         pos = [t for t in rest if not t.startswith("-")]
         if len(pos) != 2:

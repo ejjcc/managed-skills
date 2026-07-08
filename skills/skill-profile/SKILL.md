@@ -15,7 +15,8 @@ Run `skill-profile <command>` (single-file Python 3 CLI; commonly installed at
 
 | Task | Command |
 |---|---|
-| Load a profile | `skill-profile apply <profile> [--dry-run]` |
+| Load a profile (current project) | `skill-profile apply <profile> [--dry-run]` |
+| Load device-wide (every session on this machine; never syncs) | `skill-profile apply <profile> --global` (also `link/unlink/clear --global`) |
 | Link a single skill or whole group ad hoc | `skill-profile link <skill\|group>...` |
 | Unlink | `skill-profile unlink <skill\|group>...` / `skill-profile clear` |
 | Status (catalog drift + project links) | `skill-profile status` |

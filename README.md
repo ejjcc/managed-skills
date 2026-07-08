@@ -73,6 +73,8 @@ skill-profile forget old-skill               # after uninstalling one
 
 Changes take effect in **new** sessions. The tool only ever removes symlinks that point into the pool — real project skills and foreign symlinks are never touched.
 
+**Device-level profiles**: `apply <profile> --global` (and `link/unlink/clear --global`) manages the links in the global skills dir instead of a project — e.g. a work machine loads the work profile for every session. The links stay local to the machine: a managed `.gitignore` inside the skills dir (which ignores itself) keeps them out of a version-controlled config repo, even one using a whitelist-style root .gitignore.
+
 ## Agent integration
 
 Install the companion wrapper skill so your agent can drive the tool from natural language ("load the frontend profile", "link sql-tuning into this project", "classify this new skill"):
