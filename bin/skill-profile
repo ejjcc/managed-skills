@@ -27,14 +27,25 @@ Commands (run inside a project directory):
   skill-profile clear                        remove all managed links here
   skill-profile status                       project links + global/pool drift check
   skill-profile list                         profiles and pool groups
+  skill-profile add <skill> <group> [--link] classify a (newly installed) skill:
+                                             record it in the catalog and move it
+                                             between global and pool to match.
+                                             <group> is an existing group name, or
+                                             global/<new> | pool/<new> to create
+                                             one. --link also links it here.
+  skill-profile forget <skill>               drop a skill from the catalog
+                                             (after uninstalling it)
   skill-profile sync-pool [--dry-run]        move global skills listed under
                                              catalog "pool" into the pool dir
+
+Install flow with any installer: install as usual (lands in the global
+skills dir), then `skill-profile add <name> <group>` to classify and park it.
 
 Only symlinks pointing into the pool are ever removed; real project skills
 and foreign symlinks are never touched. New sessions pick up changes.
 """
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 import json
 import os
@@ -122,9 +133,9 @@ def resolve_selection(tokens, pool_groups, pool_dir):
 def project_paths(cfg):
     proj = os.getcwd()
     for guarded in (cfg["skills_dir"], cfg["pool_dir"], CONFIG_HOME):
-        parent = os.path.realpath(os.path.dirname(guarded))
-        if os.path.realpath(proj).startswith(parent + os.sep) or os.path.realpath(proj) == parent:
-            die(f"refusing to manage links under {parent}; cd to a project")
+        g = os.path.realpath(guarded)
+        if os.path.realpath(proj) == g or os.path.realpath(proj).startswith(g + os.sep):
+            die(f"refusing to manage links inside {guarded}; cd to a project")
     links_dir = os.path.join(proj, cfg["project_dir"])
     state_path = os.path.join(os.path.dirname(links_dir), ".skill-profile")
     return proj, links_dir, state_path
@@ -307,6 +318,89 @@ def cmd_sync_pool(dry_run):
     print(f"moved {len(to_move)} skill(s) to pool. Remember to commit if version-controlled.")
 
 
+def save_catalog(cat):
+    with open(CATALOG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cat, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+
+
+def remove_from_catalog(cat, skill):
+    """Drop skill from every group; return list of (section, group) it was in."""
+    hits = []
+    for section in ("global", "pool"):
+        for group, skills in cat.get(section, {}).items():
+            if skill in skills:
+                skills.remove(skill)
+                hits.append((section, group))
+    return hits
+
+
+def cmd_add(skill, group_token, link):
+    _, _, cfg = load_catalog()
+    cat = load_json(CATALOG_PATH)
+
+    in_global = skill in skill_dirs(cfg["skills_dir"])
+    in_pool = skill in skill_dirs(cfg["pool_dir"])
+    if not in_global and not in_pool:
+        die(f"skill '{skill}' not found in {cfg['skills_dir']} or {cfg['pool_dir']}\n"
+            f"Install it first, then classify it.")
+
+    # resolve target group: existing name, or section/<new-name> to create
+    if "/" in group_token:
+        section, group = group_token.split("/", 1)
+        if section not in ("global", "pool"):
+            die(f"group must be <existing-name>, global/<name>, or pool/<name>")
+    else:
+        matches = [
+            (s, group_token)
+            for s in ("global", "pool")
+            if group_token in cat.get(s, {})
+        ]
+        if not matches:
+            known = [g for s in ("global", "pool") for g in cat.get(s, {})]
+            die(f"unknown group '{group_token}' (known: {', '.join(known)}); "
+                f"use global/{group_token} or pool/{group_token} to create it")
+        section, group = matches[0]
+
+    previous = remove_from_catalog(cat, skill)
+    cat.setdefault(section, {}).setdefault(group, [])
+    cat[section][group] = sorted(set(cat[section][group]) | {skill})
+    save_catalog(cat)
+    moved_from = ", ".join(f"{s}/{g}" for s, g in previous if (s, g) != (section, group))
+    print(f"catalog: {skill} -> {section}/{group}" + (f" (was {moved_from})" if moved_from else ""))
+
+    # relocate the skill directory to match its section
+    if section == "pool" and in_global:
+        os.makedirs(cfg["pool_dir"], exist_ok=True)
+        dst = os.path.join(cfg["pool_dir"], skill)
+        if os.path.exists(dst):
+            die(f"pool already has '{skill}'; resolve manually")
+        os.rename(os.path.join(cfg["skills_dir"], skill), dst)
+        print(f"moved {skill}: global -> pool")
+    elif section == "global" and in_pool:
+        dst = os.path.join(cfg["skills_dir"], skill)
+        if os.path.exists(dst):
+            die(f"global already has '{skill}'; resolve manually")
+        os.rename(os.path.join(cfg["pool_dir"], skill), dst)
+        print(f"moved {skill}: pool -> global")
+
+    if link:
+        if section != "pool":
+            print("(--link ignored: skill is global, every session sees it)")
+        else:
+            cmd_link([skill])
+    print("Remember to commit if version-controlled.")
+
+
+def cmd_forget(skill):
+    cat = load_json(CATALOG_PATH)
+    hits = remove_from_catalog(cat, skill)
+    if not hits:
+        die(f"'{skill}' is not in the catalog")
+    save_catalog(cat)
+    print(f"catalog: removed {skill} (was in {', '.join(f'{s}/{g}' for s, g in hits)})")
+
+
 def main():
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):
@@ -330,10 +424,19 @@ def main():
         cmd_link([t for t in rest if not t.startswith("-")], unlink=True)
     elif cmd == "clear":
         cmd_clear()
+    elif cmd == "add":
+        pos = [t for t in rest if not t.startswith("-")]
+        if len(pos) != 2:
+            die("usage: skill-profile add <skill> <group> [--link]")
+        cmd_add(pos[0], pos[1], "--link" in rest)
+    elif cmd == "forget":
+        if len(rest) != 1:
+            die("usage: skill-profile forget <skill>")
+        cmd_forget(rest[0])
     elif cmd == "sync-pool":
         cmd_sync_pool("--dry-run" in rest)
     else:
-        die(f"unknown command '{cmd}' (try: apply, link, unlink, clear, status, list, sync-pool)")
+        die(f"unknown command '{cmd}' (try: apply, link, unlink, clear, status, list, add, forget, sync-pool)")
 
 
 if __name__ == "__main__":

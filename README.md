@@ -59,11 +59,23 @@ skill-profile list                   # profiles and pool groups
 skill-profile clear                  # remove all managed links from this project
 ```
 
+Installing a new skill (works with any installer — marketplace, `npx skills`, git clone, hand-written):
+
+```bash
+# 1. install as usual; it lands in the global skills dir
+# 2. classify it — this records it in the catalog AND moves it to where it belongs:
+skill-profile add sql-tuning data            # into an existing pool group (parks it)
+skill-profile add sql-tuning data --link     # ...and link it into this project now
+skill-profile add my-daily-tool base         # into a global group (stays always-on)
+skill-profile add new-thing pool/experiments # create a new group on the fly
+skill-profile forget old-skill               # after uninstalling one
+```
+
 Changes take effect in **new** sessions. The tool only ever removes symlinks that point into the pool — real project skills and foreign symlinks are never touched.
 
 ## Maintenance
 
-- **New skill installed?** It lands in your global dir; `status` flags it as unclassified. Add it to a `global` group (keep) or a `pool` group and run `sync-pool` (park).
+- **New skill installed?** It lands in your global dir; `status` flags it as unclassified. Run `skill-profile add <name> <group>` to classify it (moving between global and pool happens automatically). `sync-pool` remains available for bulk migrations after editing `catalog.json` by hand.
 - **Multi-device**: put the config home and pool inside whatever directory you already sync (e.g. a git-managed `~/.claude`); the tool itself is a single file you copy along.
 - Out of scope: plugin skills (manage via `enabledPlugins` / `/plugin`) and bundled skills (`disableBundledSkills`).
 
