@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""skill-profile: per-project agent-skill loading via symlinks into a skill pool.
+
+Layout (defaults, all configurable):
+  ~/.claude/skills/         lean permanent base (never touched by this tool)
+  ~/.claude/skills-pool/    parked skills (storage, loaded by no session)
+  <project>/.claude/skills/<name> -> pool   symlinks managed by this tool
+
+Claude Code follows symlinks in project .claude/skills/ natively and dedups
+skills reachable from more than one location. Global settings are never
+modified: switching a profile only rewrites symlinks in the current project.
+
+Configuration:
+  Config home = $SKILL_PROFILE_HOME, else ~/.claude/skill-profiles/
+    catalog.json    skill -> group mapping ("global" and "pool" sections),
+                    plus optional "config" overrides:
+                      {"config": {"skills_dir":  "~/.claude/skills",
+                                  "pool_dir":    "~/.claude/skills-pool",
+                                  "project_dir": ".claude/skills"}}
+    profiles/*.json presets: {"description": "...",
+                              "groups": ["work"], "skills": ["extra-skill"]}
+
+Commands (run inside a project directory):
+  skill-profile apply <profile> [--dry-run]  link the profile's pool skills here
+  skill-profile link <group|skill>...        add pool skills/groups ad hoc
+  skill-profile unlink <group|skill>...      remove managed links
+  skill-profile clear                        remove all managed links here
+  skill-profile status                       project links + global/pool drift check
+  skill-profile list                         profiles and pool groups
+  skill-profile sync-pool [--dry-run]        move global skills listed under
+                                             catalog "pool" into the pool dir
+
+Only symlinks pointing into the pool are ever removed; real project skills
+and foreign symlinks are never touched. New sessions pick up changes.
+"""
+
+__version__ = "0.2.0"
+
+import json
+import os
+import subprocess
+import sys
+import glob as globmod
+
+CONFIG_HOME = os.environ.get(
+    "SKILL_PROFILE_HOME", os.path.expanduser("~/.claude/skill-profiles")
+)
+CATALOG_PATH = os.path.join(CONFIG_HOME, "catalog.json")
+PROFILES_DIR = os.path.join(CONFIG_HOME, "profiles")
+EXCLUDE_BEGIN = "# >>> skill-profile managed >>>"
+EXCLUDE_END = "# <<< skill-profile managed <<<"
+
+DEFAULT_CONFIG = {
+    "skills_dir": "~/.claude/skills",
+    "pool_dir": "~/.claude/skills-pool",
+    "project_dir": ".claude/skills",
+}
+
+
+def die(msg):
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def load_json(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def load_catalog():
+    if not os.path.exists(CATALOG_PATH):
+        die(f"catalog not found: {CATALOG_PATH}\n"
+            f"Create it (see README) or set $SKILL_PROFILE_HOME.")
+    cat = load_json(CATALOG_PATH)
+    cfg = {**DEFAULT_CONFIG, **cat.get("config", {})}
+    cfg = {k: os.path.expanduser(v) for k, v in cfg.items()}
+    return cat.get("global", {}), cat.get("pool", {}), cfg
+
+
+def skill_dirs(root):
+    if not os.path.isdir(root):
+        return []
+    out = []
+    for name in sorted(os.listdir(root)):
+        d = os.path.join(root, name)
+        if os.path.isdir(d) and os.path.exists(os.path.join(d, "SKILL.md")):
+            out.append(name)
+    return out
+
+
+def profile_names():
+    return sorted(
+        os.path.basename(p)[:-5]
+        for p in globmod.glob(os.path.join(PROFILES_DIR, "*.json"))
+    )
+
+
+def load_profile(name):
+    path = os.path.join(PROFILES_DIR, f"{name}.json")
+    if not os.path.exists(path):
+        die(f"profile '{name}' not found; available: {', '.join(profile_names()) or '(none)'}")
+    return load_json(path)
+
+
+def resolve_selection(tokens, pool_groups, pool_dir):
+    """Expand group names / skill names into a set of pool skill names."""
+    in_pool = set(skill_dirs(pool_dir))
+    selected, missing = set(), []
+    for t in tokens:
+        if t in pool_groups:
+            selected.update(s for s in pool_groups[t] if s in in_pool)
+            for s in pool_groups[t]:
+                if s not in in_pool:
+                    missing.append(f"{s} (group {t})")
+        elif t in in_pool:
+            selected.add(t)
+        else:
+            missing.append(t)
+    return selected, missing
+
+
+def project_paths(cfg):
+    proj = os.getcwd()
+    for guarded in (cfg["skills_dir"], cfg["pool_dir"], CONFIG_HOME):
+        parent = os.path.realpath(os.path.dirname(guarded))
+        if os.path.realpath(proj).startswith(parent + os.sep) or os.path.realpath(proj) == parent:
+            die(f"refusing to manage links under {parent}; cd to a project")
+    links_dir = os.path.join(proj, cfg["project_dir"])
+    state_path = os.path.join(os.path.dirname(links_dir), ".skill-profile")
+    return proj, links_dir, state_path
+
+
+def managed_links(links_dir, pool_dir):
+    """Symlinks in links_dir that resolve into the pool."""
+    out = {}
+    if not os.path.isdir(links_dir):
+        return out
+    for name in sorted(os.listdir(links_dir)):
+        p = os.path.join(links_dir, name)
+        if os.path.islink(p):
+            target = os.path.realpath(p)
+            if target.startswith(os.path.realpath(pool_dir) + os.sep):
+                out[name] = target
+    return out
+
+
+def update_git_exclude(proj, link_names, cfg):
+    """Keep managed link paths in .git/info/exclude (local-only ignore)."""
+    try:
+        exclude = subprocess.run(
+            ["git", "rev-parse", "--git-path", "info/exclude"],
+            cwd=proj, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return  # not a git repo
+    exclude = os.path.join(proj, exclude) if not os.path.isabs(exclude) else exclude
+    lines = []
+    if os.path.exists(exclude):
+        with open(exclude, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    if EXCLUDE_BEGIN in lines and EXCLUDE_END in lines:
+        b, e = lines.index(EXCLUDE_BEGIN), lines.index(EXCLUDE_END)
+        lines = lines[:b] + lines[e + 1:]
+    state_rel = os.path.join(os.path.dirname(cfg["project_dir"]), ".skill-profile")
+    block = [EXCLUDE_BEGIN, state_rel]
+    block += [os.path.join(cfg["project_dir"], n) for n in sorted(link_names)]
+    block.append(EXCLUDE_END)
+    os.makedirs(os.path.dirname(exclude), exist_ok=True)
+    with open(exclude, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines + block) + "\n")
+
+
+def set_links(target_skills, state_label, dry_run, cfg):
+    proj, links_dir, state_path = project_paths(cfg)
+    current = managed_links(links_dir, cfg["pool_dir"])
+    to_add = sorted(target_skills - set(current))
+    to_remove = sorted(set(current) - target_skills)
+
+    if not to_add and not to_remove:
+        print("no changes; links already match")
+    for name in to_remove:
+        print(f"  - unlink {name}")
+    for name in to_add:
+        print(f"  + link   {name} -> {os.path.basename(cfg['pool_dir'])}/{name}")
+    if dry_run:
+        print("(dry-run: nothing written)")
+        return
+
+    os.makedirs(links_dir, exist_ok=True)
+    for name in to_remove:
+        os.remove(os.path.join(links_dir, name))
+    for name in to_add:
+        os.symlink(os.path.join(cfg["pool_dir"], name), os.path.join(links_dir, name))
+    if state_label is not None:
+        with open(state_path, "w", encoding="utf-8") as f:
+            f.write(state_label + "\n")
+    update_git_exclude(proj, target_skills, cfg)
+    print(f"project skills: {len(target_skills)} linked. Takes effect in NEW sessions.")
+
+
+def cmd_apply(name, dry_run):
+    _, pool_groups, cfg = load_catalog()
+    profile = load_profile(name)
+    selected, missing = resolve_selection(
+        profile.get("groups", []) + profile.get("skills", []), pool_groups, cfg["pool_dir"]
+    )
+    if missing:
+        print(f"warning: not found in pool: {', '.join(missing)}")
+    print(f"profile: {name} — {len(selected)} skill(s)")
+    set_links(selected, name, dry_run, cfg)
+
+
+def cmd_link(tokens, unlink=False):
+    _, pool_groups, cfg = load_catalog()
+    _, links_dir, _ = project_paths(cfg)
+    selected, missing = resolve_selection(tokens, pool_groups, cfg["pool_dir"])
+    if missing:
+        print(f"warning: not found in pool: {', '.join(missing)}")
+    if not selected:
+        die("nothing to do")
+    current = set(managed_links(links_dir, cfg["pool_dir"]))
+    target = current - selected if unlink else current | selected
+    set_links(target, None, dry_run=False, cfg=cfg)
+
+
+def cmd_clear():
+    _, _, cfg = load_catalog()
+    set_links(set(), "", dry_run=False, cfg=cfg)
+    _, _, state_path = project_paths(cfg)
+    if os.path.exists(state_path):
+        os.remove(state_path)
+
+
+def cmd_status():
+    global_groups, pool_groups, cfg = load_catalog()
+    global_expected = {s for g in global_groups.values() for s in g}
+    pool_expected = {s for g in pool_groups.values() for s in g}
+    on_global = set(skill_dirs(cfg["skills_dir"]))
+    on_pool = set(skill_dirs(cfg["pool_dir"]))
+
+    print(f"global base: {len(on_global)} skills, pool: {len(on_pool)} skills")
+    for label, items in [
+        ("global skills not in catalog (new install? classify them)", on_global - global_expected - pool_expected),
+        ("global skills that catalog says belong in pool (run sync-pool)", on_global & pool_expected),
+        ("pool skills not in catalog", on_pool - pool_expected),
+        ("catalog entries missing on disk", (global_expected - on_global) | (pool_expected - on_pool - on_global)),
+    ]:
+        if items:
+            print(f"warning: {label}:")
+            for s in sorted(items):
+                print(f"  - {s}")
+
+    proj, links_dir, state_path = project_paths(cfg)
+    links = managed_links(links_dir, cfg["pool_dir"])
+    label = None
+    if os.path.exists(state_path):
+        with open(state_path, encoding="utf-8") as f:
+            label = f.read().strip() or None
+    print(f"\nproject: {proj}")
+    print(f"applied profile: {label or '(none)'}")
+    if links:
+        print(f"linked from pool ({len(links)}):")
+        for name in sorted(links):
+            print(f"  {name}")
+    else:
+        print("no pool skills linked")
+    broken = [
+        n for n in (os.listdir(links_dir) if os.path.isdir(links_dir) else [])
+        if os.path.islink(os.path.join(links_dir, n))
+        and not os.path.exists(os.path.join(links_dir, n))
+    ]
+    if broken:
+        print(f"warning: broken symlinks in project: {', '.join(sorted(broken))}")
+
+
+def cmd_list():
+    _, pool_groups, _ = load_catalog()
+    print("profiles:")
+    for name in profile_names():
+        prof = load_profile(name)
+        groups = ",".join(prof.get("groups", []))
+        print(f"  {name:<10} [{groups}] {prof.get('description', '')}")
+    print("pool groups:")
+    for g, skills in pool_groups.items():
+        print(f"  {g:<12} {len(skills)} skills")
+
+
+def cmd_sync_pool(dry_run):
+    _, pool_groups, cfg = load_catalog()
+    pool_expected = {s for g in pool_groups.values() for s in g}
+    on_global = set(skill_dirs(cfg["skills_dir"]))
+    to_move = sorted(on_global & pool_expected)
+    if not to_move:
+        print("global is clean; nothing to move")
+        return
+    for name in to_move:
+        print(f"  move {name} -> {cfg['pool_dir']}")
+    if dry_run:
+        print("(dry-run: nothing moved)")
+        return
+    os.makedirs(cfg["pool_dir"], exist_ok=True)
+    for name in to_move:
+        dst = os.path.join(cfg["pool_dir"], name)
+        if os.path.exists(dst):
+            die(f"pool already has '{name}'; resolve manually")
+        os.rename(os.path.join(cfg["skills_dir"], name), dst)
+    print(f"moved {len(to_move)} skill(s) to pool. Remember to commit if version-controlled.")
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    if args[0] in ("-v", "--version", "version"):
+        print(f"skill-profile {__version__}")
+        return
+    cmd, rest = args[0], args[1:]
+    if cmd == "list":
+        cmd_list()
+    elif cmd == "status":
+        cmd_status()
+    elif cmd == "apply":
+        if not rest:
+            die("usage: skill-profile apply <profile> [--dry-run]")
+        cmd_apply(rest[0], "--dry-run" in rest[1:])
+    elif cmd == "link":
+        cmd_link([t for t in rest if not t.startswith("-")])
+    elif cmd == "unlink":
+        cmd_link([t for t in rest if not t.startswith("-")], unlink=True)
+    elif cmd == "clear":
+        cmd_clear()
+    elif cmd == "sync-pool":
+        cmd_sync_pool("--dry-run" in rest)
+    else:
+        die(f"unknown command '{cmd}' (try: apply, link, unlink, clear, status, list, sync-pool)")
+
+
+if __name__ == "__main__":
+    main()

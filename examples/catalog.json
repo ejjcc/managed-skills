@@ -1,0 +1,29 @@
+{
+  "config": {
+    "skills_dir": "~/.claude/skills",
+    "pool_dir": "~/.claude/skills-pool",
+    "project_dir": ".claude/skills"
+  },
+  "global": {
+    "base": [
+      "commit-helper",
+      "web-search",
+      "diagram-maker"
+    ]
+  },
+  "pool": {
+    "frontend": [
+      "react-patterns",
+      "css-audit",
+      "storybook-helper"
+    ],
+    "data": [
+      "sql-tuning",
+      "pandas-recipes"
+    ],
+    "writing": [
+      "blog-pipeline",
+      "seo-check"
+    ]
+  }
+}
