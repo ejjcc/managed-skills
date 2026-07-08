@@ -36,7 +36,9 @@ Commands (run inside a project directory):
   skill-profile forget <skill>               drop a skill from the catalog
                                              (after uninstalling it)
   skill-profile sync-pool [--dry-run]        move global skills listed under
-                                             catalog "pool" into the pool dir
+                                             catalog "pool" into the pool dir;
+                                             a freshly (re)installed global copy
+                                             replaces its stale pool copy
 
 Install flow with any installer: install as usual (lands in the global
 skills dir), then `skill-profile add <name> <group>` to classify and park it.
@@ -45,10 +47,11 @@ Only symlinks pointing into the pool are ever removed; real project skills
 and foreign symlinks are never touched. New sessions pick up changes.
 """
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import glob as globmod
@@ -300,22 +303,30 @@ def cmd_sync_pool(dry_run):
     _, pool_groups, cfg = load_catalog()
     pool_expected = {s for g in pool_groups.values() for s in g}
     on_global = set(skill_dirs(cfg["skills_dir"]))
+    on_pool = set(skill_dirs(cfg["pool_dir"]))
     to_move = sorted(on_global & pool_expected)
     if not to_move:
         print("global is clean; nothing to move")
         return
     for name in to_move:
-        print(f"  move {name} -> {cfg['pool_dir']}")
+        verb = "refresh" if name in on_pool else "move"
+        print(f"  {verb} {name} -> {cfg['pool_dir']}")
     if dry_run:
         print("(dry-run: nothing moved)")
         return
     os.makedirs(cfg["pool_dir"], exist_ok=True)
+    refreshed = 0
     for name in to_move:
         dst = os.path.join(cfg["pool_dir"], name)
         if os.path.exists(dst):
-            die(f"pool already has '{name}'; resolve manually")
+            # an installer refreshed the skill into the global dir; the global
+            # copy is newer, so the stale pool copy is replaced (recoverable
+            # from version control)
+            shutil.rmtree(dst)
+            refreshed += 1
         os.rename(os.path.join(cfg["skills_dir"], name), dst)
-    print(f"moved {len(to_move)} skill(s) to pool. Remember to commit if version-controlled.")
+    note = f" ({refreshed} stale pool cop(ies) replaced)" if refreshed else ""
+    print(f"moved {len(to_move)} skill(s) to pool{note}. Remember to commit if version-controlled.")
 
 
 def save_catalog(cat):

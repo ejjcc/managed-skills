@@ -76,6 +76,7 @@ Changes take effect in **new** sessions. The tool only ever removes symlinks tha
 ## Maintenance
 
 - **New skill installed?** It lands in your global dir; `status` flags it as unclassified. Run `skill-profile add <name> <group>` to classify it (moving between global and pool happens automatically). `sync-pool` remains available for bulk migrations after editing `catalog.json` by hand.
+- **Upstream refresh of pooled skills**: installers only see the global dir, so parked skills neither get overwritten nor updated. To refresh a skill suite (e.g. `npx skills add larksuite/cli -y -g` reinstalls all its skills into the global dir), just run the installer and then `skill-profile sync-pool` — pool-cataloged skills move back to the pool, and a freshly installed copy replaces its stale pool copy.
 - **Multi-device**: put the config home and pool inside whatever directory you already sync (e.g. a git-managed `~/.claude`); the tool itself is a single file you copy along.
 - Out of scope: plugin skills (manage via `enabledPlugins` / `/plugin`) and bundled skills (`disableBundledSkills`).
 
